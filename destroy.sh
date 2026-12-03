@@ -1239,6 +1239,11 @@ main() {
     if [ "$_provisioner" = "terraform" ]; then
         echo "  - 付随するすべてのTerraform管理リソース"
     fi
+    if [ "${KEEP_OCM_ROLE:-false}" = "true" ]; then
+        echo "  - ocm-role は KEEP_OCM_ROLE=true のため保持"
+    else
+        echo "  - ocm-role（他クラスターが無い場合のみ unlink / 削除）"
+    fi
     echo ""
     read -p "本当に削除を続行しますか？ (yes/no): " -r
     echo
@@ -1265,6 +1270,11 @@ main() {
     local _iam_cluster_name
     _iam_cluster_name=$(read_cluster_origin_name)
     cleanup_iam_resources "${_iam_cluster_name}"
+
+    # ステップ4.6: ocm-role 削除（deploy の ensure と対称。他クラスター残存時はスキップ）
+    # shellcheck source=scripts/ocm-role.sh
+    source "${SCRIPT_DIR}/scripts/ocm-role.sh"
+    remove_ocm_role
 
     # ステップ5: ENIのクリーンアップを待機
     wait_for_eni_cleanup
@@ -1294,6 +1304,7 @@ main() {
     log_info "削除されたリソース："
     echo "  - ROSA HCPクラスター（フェーズ1、方式: ${_provisioner}）"
     echo "  - VPCとネットワークリソース（フェーズ2）"
+    echo "  - ocm-role（KEEP_OCM_ROLE 未設定かつ他クラスター無しの場合）"
     echo "  - すべての関連リソース"
 
     # メタデータファイルが残っている場合は削除する
@@ -1301,6 +1312,12 @@ main() {
     if [ -f "$_meta_file" ]; then
         rm -f "$_meta_file"
         log_info "クラスター起源メタデータを削除しました: ${_meta_file}"
+    fi
+    # External Auth 用の break-glass kubeconfig / Issuer CA を削除（当該クラスター分のみ）
+    local _ea_name="${TF_VAR_cluster_name:-}"
+    if [ -n "$_ea_name" ]; then
+        rm -f "${SCRIPT_DIR}/.rosa-demo/${_ea_name}-break-glass.kubeconfig" \
+              "${SCRIPT_DIR}/.rosa-demo/${_ea_name}-issuer-ca.crt"
     fi
     echo ""
     log_info "注意: AnsibleやGitOpsで作成されたOpenShiftリソースは"

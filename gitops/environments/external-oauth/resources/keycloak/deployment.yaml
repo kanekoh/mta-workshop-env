@@ -1,0 +1,83 @@
+# Keycloak（start-dev / 組み込み H2）
+# - realm (users / clients / groups) は Ansible が Secret keycloak-realm-import として生成し、
+#   起動時に --import-realm で取り込む（DB はコンテナ内のため再起動で Secret の内容に戻る）
+# - 以下は Ansible が作成するまで Pod は ContainerCreating のまま待機する:
+#     Secret    keycloak-admin          … 管理コンソール admin パスワード
+#     Secret    keycloak-realm-import   … realm JSON（パスワードを含むため Git 管理外）
+#     ConfigMap keycloak-env            … KC_HOSTNAME（Route のホスト名から生成。Issuer を固定）
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak
+  namespace: keycloak
+  labels:
+    app: keycloak
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: keycloak
+  template:
+    metadata:
+      labels:
+        app: keycloak
+    spec:
+      containers:
+        - name: keycloak
+          image: quay.io/keycloak/keycloak:26.2
+          args:
+            - start-dev
+            - --import-realm
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: management
+              containerPort: 9000
+          envFrom:
+            - configMapRef:
+                name: keycloak-env
+          env:
+            - name: KC_BOOTSTRAP_ADMIN_USERNAME
+              value: admin
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-admin
+                  key: password
+            - name: KC_PROXY_HEADERS
+              value: xforwarded
+            - name: KC_HTTP_ENABLED
+              value: "true"
+            - name: KC_HEALTH_ENABLED
+              value: "true"
+          volumeMounts:
+            - name: realm-config
+              mountPath: /opt/keycloak/data/import
+              readOnly: true
+          resources:
+            requests:
+              cpu: 500m
+              memory: 768Mi
+            limits:
+              cpu: "2"
+              memory: 1536Mi
+          startupProbe:
+            httpGet:
+              path: /health/started
+              port: 9000
+            periodSeconds: 10
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 9000
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 9000
+            periodSeconds: 30
+      volumes:
+        - name: realm-config
+          secret:
+            secretName: keycloak-realm-import

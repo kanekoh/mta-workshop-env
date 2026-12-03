@@ -1,0 +1,75 @@
+{
+  "realm": {{ kc_realm | to_json }},
+  "enabled": true,
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": false,
+  "duplicateEmailsAllowed": false,
+  "accessTokenLifespan": 900,
+  "ssoSessionIdleTimeout": 28800,
+  "ssoSessionMaxLifespan": 36000,
+  "groups": [
+    { "name": {{ ea_admin_group | to_json }}, "path": {{ ('/' ~ ea_admin_group) | to_json }} },
+    { "name": {{ ea_users_group | to_json }}, "path": {{ ('/' ~ ea_users_group) | to_json }} }
+  ],
+  "clients": [
+    {
+      "clientId": {{ ea_console_client_id | to_json }},
+      "name": "OpenShift Web Console",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": {{ ea_console_client_secret | to_json }},
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [ {{ (ea_console_url ~ '/auth/callback') | to_json }} ],
+      "webOrigins": [ {{ ea_console_url | to_json }} ],
+      "attributes": {
+        "post.logout.redirect.uris": {{ (ea_console_url ~ '/*') | to_json }}
+      },
+      "protocolMappers": {{ ea_protocol_mappers | to_json }}
+    },
+    {
+      "clientId": {{ ea_cli_client_id | to_json }},
+      "name": "OpenShift CLI (oc-oidc)",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [ "http://localhost:8080/*", "http://127.0.0.1:8080/*" ],
+      "webOrigins": [ "+" ],
+      "protocolMappers": {{ ea_protocol_mappers | to_json }}
+    }
+  ],
+  "users": [
+    {
+      "username": {{ ea_admin_username | to_json }},
+      "email": {{ (ea_admin_username ~ '@example.com') | to_json }},
+      "emailVerified": true,
+      "firstName": "Cluster",
+      "lastName": "Admin",
+      "enabled": true,
+      "groups": [ {{ ('/' ~ ea_admin_group) | to_json }} ],
+      "credentials": [
+        { "type": "password", "value": {{ ea_admin_password | to_json }}, "temporary": false }
+      ]
+    }{% for i in range(1, (ea_user_count | int) + 1) %},
+    {
+      "username": "user{{ i }}",
+      "email": "user{{ i }}@example.com",
+      "emailVerified": true,
+      "firstName": "User",
+      "lastName": "{{ i }}",
+      "enabled": true,
+      "groups": [ {{ ('/' ~ ea_users_group) | to_json }} ],
+      "credentials": [
+        { "type": "password", "value": {{ ea_user_password | to_json }}, "temporary": false }
+      ]
+    }{% endfor %}
+
+  ]
+}

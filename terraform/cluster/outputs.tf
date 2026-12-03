@@ -27,14 +27,20 @@ output "cluster_domain" {
 # Admin User Information
 output "cluster_admin_username" {
   description = "Cluster admin username"
-  value       = var.create_admin_user ? module.rosa_hcp.cluster_admin_username : "N/A"
+  value       = local.create_admin_user ? module.rosa_hcp.cluster_admin_username : "N/A"
   sensitive   = true
 }
 
 output "cluster_admin_password" {
   description = "Cluster admin password (sensitive)"
-  value       = var.create_admin_user ? module.rosa_hcp.cluster_admin_password : "N/A"
+  value       = local.create_admin_user ? module.rosa_hcp.cluster_admin_password : "N/A"
   sensitive   = true
+}
+
+# External Authentication
+output "external_auth_providers_enabled" {
+  description = "Whether external authentication providers are enabled on the cluster"
+  value       = var.external_auth_providers_enabled
 }
 
 # OIDC Information
@@ -88,14 +94,17 @@ output "ansible_inventory_json" {
       version     = var.ocp_version
     }
     admin_user = {
-      username = var.create_admin_user ? module.rosa_hcp.cluster_admin_username : ""
-      password = var.create_admin_user ? module.rosa_hcp.cluster_admin_password : ""
+      username = local.create_admin_user ? module.rosa_hcp.cluster_admin_username : ""
+      password = local.create_admin_user ? module.rosa_hcp.cluster_admin_password : ""
     }
     network = {
       vpc_id             = var.vpc_id
       vpc_cidr           = var.vpc_cidr
       public_subnet_ids  = var.public_subnet_ids
       private_subnet_ids = var.private_subnet_ids
+    }
+    external_auth = {
+      enabled = var.external_auth_providers_enabled
     }
     role_arns = {
       devspaces = local.admin_user_arn

@@ -255,6 +255,11 @@ reconcile_argocd_path() {
     fi
 }
 
+# External Authentication（外部 OIDC）が有効なプロファイルか
+is_external_auth_enabled() {
+    [ "${TF_VAR_external_auth_providers_enabled:-false}" = "true" ]
+}
+
 # 環境変数の確認
 check_environment() {
     log_info "環境変数の確認中..."
@@ -893,6 +898,10 @@ deploy_cluster_rosa_cli() {
     if [ -n "$billing_account" ]; then
         create_args+=(--billing-account "${billing_account}")
     fi
+    if is_external_auth_enabled; then
+        create_args+=(--external-auth-providers-enabled)
+        log_info "External Authentication を有効にしてクラスターを作成します"
+    fi
 
     if rosa create cluster "${create_args[@]}"; then
         log_success "ROSA CLI でクラスターの作成が完了しました！"
@@ -1090,6 +1099,11 @@ main() {
     
     # ステップ3: ROSAの準備
     rosa_login
+
+    # ステップ3.5: ocm-role（Org × AWS アカウント認可・冪等。destroy で対称削除）
+    # shellcheck source=scripts/ocm-role.sh
+    source "${SCRIPT_DIR}/scripts/ocm-role.sh"
+    ensure_ocm_role
     
     # ステップ4: フェーズ1 - ネットワークリソースの構築
     deploy_network
@@ -1142,7 +1156,16 @@ main() {
     log_info "クラスター構築はTerraformで完了しました"
 
     # ステップ7: クラスターアクセス確認
-    verify_cluster_access
+    if is_external_auth_enabled; then
+        # External Auth では htpasswd/admin ユーザーが無いため break-glass kubeconfig で接続
+        log_info "External Auth 有効: break-glass credential でクラスターに接続します"
+        # shellcheck source=scripts/external-auth.sh
+        source "${SCRIPT_DIR}/scripts/external-auth.sh"
+        ensure_break_glass_kubeconfig "${TF_VAR_cluster_name}"
+        oc get nodes || true
+    else
+        verify_cluster_access
+    fi
 
     # ステップ8: Ansibleによる追加設定（環境変数で有効化された場合のみ）
     if [ "${RUN_ANSIBLE:-}" = "true" ]; then
@@ -1182,6 +1205,22 @@ main() {
 
     log_info "次のステップ："
     echo ""
+    if is_external_auth_enabled; then
+        echo "  1. クラスターにログイン（External Auth / Keycloak）"
+        echo "     Console: ${CONSOLE_URL:-<Console URL>} → Keycloak のログイン画面"
+        echo "     CLI    : ./scripts/external-auth.sh login-help  でコマンド例を表示"
+        echo "     Break-glass (cluster-admin 相当の緊急用):"
+        echo "       export KUBECONFIG=${KUBECONFIG:-<.rosa-demo/<cluster>-break-glass.kubeconfig>}"
+        echo ""
+        echo "  2. ユーザー"
+        echo "     ${EXTERNAL_AUTH_ADMIN_USERNAME:-cluster-admin} (cluster-admin 権限)"
+        if [ "${TF_VAR_workshop_user_count:-0}" -gt 0 ] 2>/dev/null; then
+            echo "     user1 .. user${TF_VAR_workshop_user_count} (一般ユーザー)"
+        fi
+        echo ""
+        return 0
+    fi
+
     echo "  1. クラスターにログイン"
     if [ -n "$CLUSTER_API" ] && [ -n "$ADMIN_USER" ] && [ -n "$ADMIN_PASS" ]; then
         echo "     oc login ${CLUSTER_API} -u ${ADMIN_USER} -p ${ADMIN_PASS}"

@@ -39,11 +39,19 @@ module "rosa_hcp" {
     rosa_creator_arn = data.aws_caller_identity.current.arn
   }
 
+  # --- External Authentication (外部 OIDC) ---
+  # true の場合、組み込み OAuth サーバーは使われず、外部 OIDC (Keycloak 等) で認証する。
+  # クラスター作成時のみ指定可能（後から変更不可）。
+  external_auth_providers_enabled = var.external_auth_providers_enabled ? true : null
+
   # --- Admin ユーザ作成 ---
-  create_admin_user = var.create_admin_user
+  # External Auth 有効時は htpasswd ベースの admin ユーザーは作成できないため無効化
+  create_admin_user = local.create_admin_user
   
-  admin_credentials_username = var.cluster_admin_username
-  admin_credentials_password = var.cluster_admin_password
+  # admin_credentials が設定されていると create_admin_user=false は無視され、
+  # htpasswd IDP が作成されてしまう（External Auth クラスターでは 400 エラー）ため null にする
+  admin_credentials_username = var.external_auth_providers_enabled ? null : var.cluster_admin_username
+  admin_credentials_password = var.external_auth_providers_enabled ? null : var.cluster_admin_password
 
   # クラスター作成の待機を無効化（IDP作成を並行して実行するため）
   wait_for_create_complete            = true
@@ -53,7 +61,9 @@ module "rosa_hcp" {
 # HTPasswd IDP for admin + workshop users
 resource "rhcs_identity_provider" "workshop_htpasswd" {
   # admin / workshop 両方のパスワードが設定されているときだけ作成
+  # External Auth 有効時は IDP (OAuth) が使えないため作成しない
   count = (
+    !var.external_auth_providers_enabled &&
     var.admin_password != null && var.admin_password != "" &&
     var.workshop_user_password != null && var.workshop_user_password != ""
   ) ? 1 : 0
@@ -83,7 +93,10 @@ resource "rhcs_identity_provider" "workshop_htpasswd" {
 
 # HTPasswd IDP for developer user
 resource "rhcs_identity_provider" "developer_htpasswd" {
-  count = var.developer_password != null && var.developer_password != "" ? 1 : 0
+  count = (
+    !var.external_auth_providers_enabled &&
+    var.developer_password != null && var.developer_password != ""
+  ) ? 1 : 0
 
   cluster = local.cluster_id
   name    = "developer-htpasswd"

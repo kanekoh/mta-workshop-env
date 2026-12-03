@@ -1,0 +1,17 @@
+# Issuer URL: https://<spec.host>/realms/<KEYCLOAK_REALM>
+# ROSA HCP の kube-apiserver（Hosted Control Plane 側）がこの URL に到達できる必要がある。
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: keycloak
+  namespace: keycloak
+spec:
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  to:
+    kind: Service
+    name: keycloak
+    weight: 100
+  port:
+    targetPort: http

@@ -12,6 +12,7 @@
 | `ai-serving.env` | AI モデルサービング | RHOAI, GPU, KServe |
 | `observability.env` | 可観測性デモ | Logging, Monitoring |
 | `mce-odf.env` | MCE + ODF + HCP | Multicluster Engine, ODF, Hosted Control Planes |
+| `external-oauth.env` | External Auth 検証 | Keycloak（外部 OIDC）, break-glass credential |
 | `custom-example.env` | テンプレート | カスタマイズ用 |
 
 ## 使い方
@@ -141,3 +142,79 @@ export HCP_BASE_DOMAIN="sandbox1863.opentlc.com"
 ./scripts/hcp-create-cluster.sh status    # 状態確認
 ./scripts/hcp-create-cluster.sh destroy   # 削除
 ```
+
+---
+
+## external-oauth プロファイル: Keycloak による External Authentication
+
+ROSA HCP の組み込み OAuth サーバーを使わず、Keycloak を External OIDC Provider として
+kube-apiserver / Console が直接トークンを検証する構成。
+
+### 構成
+
+```
+deploy.sh
+ ├─ Terraform: ROSA HCP (external_auth_providers_enabled = true)
+ │              ※ htpasswd IDP / admin ユーザーは作成しない
+ ├─ scripts/external-auth.sh: rosa create break-glass-credential → .rosa-demo/<cluster>-break-glass.kubeconfig
+ └─ Ansible (KUBECONFIG = break-glass)
+     ├─ gitops        : ArgoCD → gitops/environments/external-oauth/apps
+     │                   ├─ keycloak            (Deployment / Service / Route)
+     │                   └─ external-auth-rbac  (Group cluster-admins → ClusterRole cluster-admin)
+     └─ external_auth : setup_external_auth.yml
+                         ├─ realm "openshift" 生成（users / groups / clients）→ Secret
+                         ├─ rosa create external-auth-provider（Issuer = Keycloak Route）
+                         └─ ID トークンで kube-apiserver 認証・RBAC を自動検証
+```
+
+| 項目 | 値 |
+|------|-----|
+| Issuer URL | `https://<keycloak route>/realms/openshift` |
+| username claim | `preferred_username` |
+| groups claim | `groups`（Keycloak グループ名、フルパスなし） |
+| audiences | `openshift-console`, `openshift-cli` |
+| Console クライアント | `openshift-console`（confidential, redirect `<console>/auth/callback`） |
+| CLI クライアント | `openshift-cli`（public, redirect `http://localhost:8080/*`） |
+
+| ユーザー | Keycloak グループ | 権限 |
+|---------|------------------|------|
+| `cluster-admin` | `cluster-admins` | ClusterRole `cluster-admin` |
+| `user1`..`userN`（N = `TF_VAR_workshop_user_count`） | `workshop-users` | 既定（self-provisioner でプロジェクト作成可） |
+
+### 前提
+
+- `env.sh` に `EXTERNAL_AUTH_ADMIN_PASSWORD` / `EXTERNAL_AUTH_USER_PASSWORD` を設定
+  （未設定時は `TF_VAR_admin_password` / `TF_VAR_workshop_user_password`）
+- `gitops/environments/external-oauth/` を GitHub の `main` に push 済み（ArgoCD が参照）
+- `CLUSTER_VIA=terraform`（rosa-cli 方式は Ansible が動かないため未対応）
+
+### デプロイ
+
+```bash
+export PROFILE=external-oauth
+./deploy.sh
+```
+
+### ログイン
+
+```bash
+# Console: ブラウザで Console URL → Keycloak ログイン画面
+
+# CLI（oc-oidc プラグイン、ブラウザが開く）
+./scripts/external-auth.sh login-help
+
+# 緊急用（Keycloak 停止時など）: break-glass kubeconfig（有効期限 BREAK_GLASS_EXPIRATION, 最大 24h）
+eval "$(./scripts/external-auth.sh kubeconfig | tail -1)"
+
+# 状態確認
+./scripts/external-auth.sh status
+```
+
+### 制約・注意
+
+- External Auth は **クラスター作成時のみ** 有効化できる（既存クラスターを切り替え不可）
+- External auth provider は編集不可。Issuer 変更時は `rosa delete external-auth-provider` 後に再実行
+- Keycloak は同一クラスター上で動作するため、Keycloak 停止中は通常ユーザーはログインできない（break-glass で復旧）
+- Keycloak は `start-dev`（組み込み H2）。Pod 再起動で realm は Secret の内容に戻る（検証用途向け）
+- 組み込み OAuth 前提の機能（Console の "Copy login command"、OpenShift OAuth を使う ArgoCD SSO 等）は利用不可
+- `openshift-cli` クライアントは自動検証のため password grant を有効化している（検証環境向け設定）

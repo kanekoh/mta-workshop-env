@@ -14,6 +14,12 @@ spec:
         port: 443
       route:
         enabled: true
+        # passthrough だと StackRox 独自証明書がブラウザに見える。
+        # reencrypt を有効にするとクライアント側は OpenShift Ingress の既定証明書を使う。
+        # （公式: central.exposure.route.reencrypt.enabled / ROX-28296）
+        # destinationCACertificate 等を省略すると Central CA / Ingress 既定値を利用。
+        reencrypt:
+          enabled: true
     persistence:
       persistentVolumeClaim:
         claimName: stackrox-db
@@ -27,3 +33,18 @@ spec:
         minReplicas: 1
         replicas: 1
     scannerComponent: Enabled
+  # Scanner V4 Matcher は初期 vuln DB ロードで 3Gi を超え OOMKilled →
+  # UI に "no timestamp available" が出る。メモリを上げて初期ロードを完走させる。
+  # （公式 article: Checklist Scanner V4 Definitions / OOMKills cause import failure）
+  scannerV4:
+    matcher:
+      scaling:
+        autoScaling: Disabled
+        replicas: 1
+      resources:
+        requests:
+          cpu: 500m
+          memory: 2Gi
+        limits:
+          cpu: "2"
+          memory: 6Gi

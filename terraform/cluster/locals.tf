@@ -2,6 +2,9 @@ locals {
   cluster_id  = module.rosa_hcp.cluster_id
   admin_group = "cluster-admins"
 
+  # External Auth 有効時は組み込み OAuth の admin ユーザー（htpasswd）を作成できない
+  create_admin_user = var.create_admin_user && !var.external_auth_providers_enabled
+
   # 初期 Worker Machine Pool の replicas（構築時のみ有効・変更不可）
   # Single-AZ (private subnet 1) = 2, Multi-AZ (3 subnets) = 3（ROSA の「private subnets の倍数」）
   initial_worker_replicas = length(var.private_subnet_ids) == 1 ? 2 : 3

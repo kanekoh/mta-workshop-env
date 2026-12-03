@@ -56,6 +56,12 @@ variable "create_admin_user" {
   default     = true
 }
 
+variable "external_auth_providers_enabled" {
+  description = "Enable external authentication (external OIDC provider such as Keycloak) instead of the built-in OAuth server. Can only be set at cluster creation. When true, htpasswd IDPs and the admin user are not created; use a break glass credential for initial access."
+  type        = bool
+  default     = false
+}
+
 variable "cluster_admin_username" {
   description = "Username for the cluster admin user. If not specified, module default will be used."
   type        = string

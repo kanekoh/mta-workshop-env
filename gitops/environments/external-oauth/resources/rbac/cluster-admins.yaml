@@ -1,0 +1,15 @@
+# External OIDC (Keycloak) の groups クレームに含まれる "cluster-admins" を cluster-admin に紐付ける。
+# External Auth では OpenShift の User/Group オブジェクトは作られず、
+# トークンの groups クレームがそのまま kube-apiserver の groups として扱われる。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: external-auth-cluster-admins
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: cluster-admins

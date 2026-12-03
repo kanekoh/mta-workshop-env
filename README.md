@@ -25,6 +25,7 @@ export PROFILE="openshift-ai"
 | `openshift-ai` | OpenShift AI 3.x 検証 | g5.xlarge x1 | RHOAI, NVIDIA GPU, NFD |
 | `observability` | Network Observability | なし | Loki, Network Observability |
 | `ai-serving` | AI モデルサービング | g5.2xlarge x1 | RHOAI, NVIDIA GPU, NFD |
+| `external-oauth` | External Auth（Keycloak を外部 OIDC として使用） | なし | Keycloak（GitOps）, `rosa create external-auth-provider` |
 
 ## 前提条件
 
@@ -44,6 +45,7 @@ Linux の場合は各ツールの公式ドキュメントを参照してくだ�
 1. **AWS 認証情報** — Access Key ID / Secret Access Key（EC2, VPC, IAM 権限）
 2. **RHCS サービスアカウント** — Terraform RHCS プロバイダー用（`RHCS_CLIENT_ID` / `RHCS_CLIENT_SECRET`）
 3. **ROSA CLI ログイン** — `rosa login --use-auth-code` または `--use-device-code`
+4. **ocm-role** — `deploy.sh` / `destroy.sh` が `scripts/ocm-role.sh` で対称に作成・削除（アカウント単位。他クラスター残存時や `KEEP_OCM_ROLE=true` では削除スキップ）
 
 ## 使用方法
 

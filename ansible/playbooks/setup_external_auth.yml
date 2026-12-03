@@ -1,0 +1,425 @@
+---
+# ROSA HCP External Authentication (Keycloak) セットアップ
+#
+# 前提:
+#   - クラスターが external_auth_providers_enabled=true で作成済み
+#   - break-glass credential の kubeconfig で接続済み（deploy.sh が KUBECONFIG を設定）
+#   - GitOps (install_gitops.yml) により keycloak Namespace / Deployment / Route が作成済み
+#
+# 処理:
+#   1. Keycloak 用 Secret / ConfigMap / realm (users, groups, clients) を生成
+#   2. Keycloak の起動と OIDC discovery を確認
+#   3. rosa create external-auth-provider で Keycloak を Issuer として登録（冪等）
+#   4. ID トークンで kube-apiserver に認証できること、RBAC が効いていることを検証
+#
+# 環境変数（profiles/external-oauth.env / env.sh）:
+#   KEYCLOAK_REALM, EXTERNAL_AUTH_PROVIDER_NAME, EXTERNAL_AUTH_ADMIN_USERNAME
+#   EXTERNAL_AUTH_ADMIN_PASSWORD (fallback: TF_VAR_admin_password)
+#   EXTERNAL_AUTH_USER_PASSWORD  (fallback: TF_VAR_workshop_user_password)
+#   KEYCLOAK_ADMIN_PASSWORD, KEYCLOAK_CONSOLE_CLIENT_SECRET（未設定時は既存 Secret 再利用 or 自動生成）
+#   EXTERNAL_AUTH_ISSUER_CA_FILE（任意: Issuer の CA を明示する場合）
+#   TF_VAR_workshop_user_count (user1..userN)
+
+- name: Setup Keycloak as ROSA HCP external OIDC provider
+  hosts: openshift
+  gather_facts: false
+  vars:
+    cluster_info_file: "{{ playbook_dir }}/../cluster_info.json"
+    repo_root: "{{ (playbook_dir ~ '/../..') | realpath }}"
+    state_dir: "{{ repo_root }}/.rosa-demo"
+    kc_namespace: keycloak
+    kc_realm: "{{ lookup('env', 'KEYCLOAK_REALM') | default('openshift', true) }}"
+    ea_provider_name: "{{ lookup('env', 'EXTERNAL_AUTH_PROVIDER_NAME') | default('keycloak', true) }}"
+    ea_console_client_id: openshift-console
+    ea_cli_client_id: openshift-cli
+    ea_admin_group: cluster-admins
+    ea_users_group: workshop-users
+    ea_admin_username: "{{ lookup('env', 'EXTERNAL_AUTH_ADMIN_USERNAME') | default('cluster-admin', true) }}"
+    ea_admin_password: "{{ lookup('env', 'EXTERNAL_AUTH_ADMIN_PASSWORD') | default(lookup('env', 'TF_VAR_admin_password'), true) }}"
+    ea_user_password: "{{ lookup('env', 'EXTERNAL_AUTH_USER_PASSWORD') | default(lookup('env', 'TF_VAR_workshop_user_password'), true) }}"
+    ea_user_count: "{{ lookup('env', 'TF_VAR_workshop_user_count') | default('5', true) | int }}"
+    ea_provider_wait_seconds: 1200
+    ea_protocol_mappers:
+      - name: groups
+        protocol: openid-connect
+        protocolMapper: oidc-group-membership-mapper
+        config:
+          claim.name: groups
+          full.path: "false"
+          id.token.claim: "true"
+          access.token.claim: "true"
+          userinfo.token.claim: "true"
+          introspection.token.claim: "true"
+      - name: preferred_username
+        protocol: openid-connect
+        protocolMapper: oidc-usermodel-attribute-mapper
+        config:
+          user.attribute: username
+          claim.name: preferred_username
+          jsonType.label: String
+          id.token.claim: "true"
+          access.token.claim: "true"
+          userinfo.token.claim: "true"
+          introspection.token.claim: "true"
+      - name: email
+        protocol: openid-connect
+        protocolMapper: oidc-usermodel-attribute-mapper
+        config:
+          user.attribute: email
+          claim.name: email
+          jsonType.label: String
+          id.token.claim: "true"
+          access.token.claim: "true"
+          userinfo.token.claim: "true"
+          introspection.token.claim: "true"
+
+  tasks:
+    # ------------------------------------------------------------------
+    # 0. 事前チェック
+    # ------------------------------------------------------------------
+    - name: Check user passwords are provided
+      ansible.builtin.assert:
+        that:
+          - ea_admin_password | length > 0
+          - ea_user_password | length > 0
+        fail_msg: >-
+          ユーザーパスワードが未設定です。env.sh に EXTERNAL_AUTH_ADMIN_PASSWORD と
+          EXTERNAL_AUTH_USER_PASSWORD（または TF_VAR_admin_password / TF_VAR_workshop_user_password）を設定してください。
+        quiet: true
+
+    - name: Load cluster information
+      ansible.builtin.set_fact:
+        cluster_info: "{{ lookup('file', cluster_info_file) | from_json }}"
+
+    - name: Ensure cluster was created with external authentication enabled
+      ansible.builtin.assert:
+        that:
+          - cluster_info.external_auth.enabled | default(false) | bool
+        fail_msg: >-
+          クラスターが External Auth 無効で作成されています（cluster_info.json の external_auth.enabled != true）。
+          External Auth はクラスター作成時にしか有効化できません。
+          TF_VAR_external_auth_providers_enabled=true でクラスターを再作成してください。
+        quiet: true
+
+    - name: Set cluster facts
+      ansible.builtin.set_fact:
+        ea_cluster_name: "{{ cluster_info.cluster.name }}"
+        ea_api_url: "{{ cluster_info.cluster.api_url | regex_replace('/$', '') }}"
+        ea_console_url: "{{ cluster_info.cluster.console_url | regex_replace('/$', '') }}"
+
+    - name: Verify cluster connection (break-glass kubeconfig)
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Namespace
+        name: default
+      register: cluster_connection
+      failed_when: false
+
+    - name: Fail if cluster is not accessible
+      ansible.builtin.fail:
+        msg: >-
+          クラスターに接続できません。break-glass kubeconfig を確認してください:
+          ./scripts/external-auth.sh kubeconfig
+      when: cluster_connection.failed | default(true) or (cluster_connection.resources | default([]) | length == 0)
+
+    # ------------------------------------------------------------------
+    # 1. Keycloak 用 Secret / ConfigMap / realm
+    # ------------------------------------------------------------------
+    - name: Wait for Keycloak Route created by ArgoCD
+      kubernetes.core.k8s_info:
+        api_version: route.openshift.io/v1
+        kind: Route
+        name: keycloak
+        namespace: "{{ kc_namespace }}"
+      register: kc_route
+      until:
+        - kc_route.resources | default([]) | length > 0
+        - kc_route.resources[0].spec.host is defined
+      retries: 120   # GitOps Operator 導入直後の初回 Sync を考慮して最大 20 分
+      delay: 10
+
+    - name: Set issuer facts
+      ansible.builtin.set_fact:
+        ea_issuer_host: "{{ kc_route.resources[0].spec.host }}"
+        ea_issuer_url: "https://{{ kc_route.resources[0].spec.host }}/realms/{{ kc_realm }}"
+
+    - name: Get existing Keycloak secrets (for idempotent secret reuse)
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Secret
+        namespace: "{{ kc_namespace }}"
+        name: "{{ item }}"
+      loop:
+        - keycloak-admin
+        - keycloak-oidc-clients
+        - keycloak-realm-import
+      register: kc_existing
+
+    - name: Resolve Keycloak admin password and console client secret
+      ansible.builtin.set_fact:
+        kc_admin_password: >-
+          {{ lookup('env', 'KEYCLOAK_ADMIN_PASSWORD')
+             | default((kc_existing.results[0].resources[0].data.password | b64decode)
+                       if (kc_existing.results[0].resources | length > 0) else '', true)
+             | default(lookup('ansible.builtin.password', '/dev/null', length=24, chars=['ascii_letters', 'digits']), true) }}
+        ea_console_client_secret: >-
+          {{ lookup('env', 'KEYCLOAK_CONSOLE_CLIENT_SECRET')
+             | default((kc_existing.results[1].resources[0].data['console-client-secret'] | b64decode)
+                       if (kc_existing.results[1].resources | length > 0) else '', true)
+             | default(lookup('ansible.builtin.password', '/dev/null', length=40, chars=['ascii_letters', 'digits']), true) }}
+        kc_prev_realm_hash: >-
+          {{ (kc_existing.results[2].resources[0].metadata.annotations | default({})).get('rosa-demo/realm-sha256', '')
+             if (kc_existing.results[2].resources | length > 0) else '' }}
+      no_log: true
+
+    - name: Strip resolved secrets
+      ansible.builtin.set_fact:
+        kc_admin_password: "{{ kc_admin_password | trim }}"
+        ea_console_client_secret: "{{ ea_console_client_secret | trim }}"
+        kc_prev_realm_hash: "{{ kc_prev_realm_hash | trim }}"
+      no_log: true
+
+    - name: Render realm definition
+      ansible.builtin.set_fact:
+        ea_realm: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/templates/keycloak-realm.json.j2') | from_json }}"
+      no_log: true
+
+    - name: Compute realm hash
+      ansible.builtin.set_fact:
+        ea_realm_hash: "{{ ea_realm | to_json | hash('sha256') }}"
+
+    - name: Create Keycloak admin Secret
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: keycloak-admin
+            namespace: "{{ kc_namespace }}"
+          type: Opaque
+          data:
+            username: "{{ 'admin' | b64encode }}"
+            password: "{{ kc_admin_password | b64encode }}"
+      no_log: true
+
+    - name: Create OIDC client Secret (referenced by rosa external-auth-provider)
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: keycloak-oidc-clients
+            namespace: "{{ kc_namespace }}"
+          type: Opaque
+          data:
+            console-client-id: "{{ ea_console_client_id | b64encode }}"
+            console-client-secret: "{{ ea_console_client_secret | b64encode }}"
+            cli-client-id: "{{ ea_cli_client_id | b64encode }}"
+      no_log: true
+
+    - name: Create Keycloak env ConfigMap (fix issuer hostname)
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: keycloak-env
+            namespace: "{{ kc_namespace }}"
+          data:
+            KC_HOSTNAME: "https://{{ ea_issuer_host }}"
+
+    - name: Create realm import Secret
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: keycloak-realm-import
+            namespace: "{{ kc_namespace }}"
+            annotations:
+              rosa-demo/realm-sha256: "{{ ea_realm_hash }}"
+          type: Opaque
+          data:
+            realm.json: "{{ ea_realm | to_json | b64encode }}"
+      no_log: true
+
+    - name: Restart Keycloak when realm definition changed
+      ansible.builtin.command: oc -n {{ kc_namespace }} rollout restart deployment/keycloak
+      when:
+        - kc_prev_realm_hash | length > 0
+        - kc_prev_realm_hash != ea_realm_hash
+      changed_when: true
+
+    - name: Wait for Keycloak rollout
+      ansible.builtin.command: oc -n {{ kc_namespace }} rollout status deployment/keycloak --timeout=60s
+      register: kc_rollout
+      until: kc_rollout.rc == 0
+      retries: 20
+      delay: 15
+      changed_when: false
+
+    # ------------------------------------------------------------------
+    # 2. OIDC discovery / CA
+    # ------------------------------------------------------------------
+    - name: Wait for OIDC discovery endpoint
+      ansible.builtin.uri:
+        url: "{{ ea_issuer_url }}/.well-known/openid-configuration"
+        validate_certs: false
+        return_content: true
+      register: kc_discovery
+      until:
+        - kc_discovery.status | default(0) == 200
+        - kc_discovery.json.issuer | default('') == ea_issuer_url
+      retries: 30
+      delay: 10
+
+    - name: Check whether issuer certificate is publicly trusted
+      ansible.builtin.uri:
+        url: "{{ ea_issuer_url }}/.well-known/openid-configuration"
+        validate_certs: true
+      register: kc_trust
+      failed_when: false
+
+    - name: Use issuer CA file from environment if provided
+      ansible.builtin.set_fact:
+        ea_issuer_ca_file: "{{ lookup('env', 'EXTERNAL_AUTH_ISSUER_CA_FILE') }}"
+      when: lookup('env', 'EXTERNAL_AUTH_ISSUER_CA_FILE') | length > 0
+
+    - name: Extract issuer certificate chain (not publicly trusted)
+      ansible.builtin.shell: |
+        set -o pipefail
+        mkdir -p "{{ state_dir }}"
+        echo | openssl s_client -showcerts -servername "{{ ea_issuer_host }}" -connect "{{ ea_issuer_host }}:443" 2>/dev/null \
+          | awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' > "{{ state_dir }}/{{ ea_cluster_name }}-issuer-ca.crt"
+        test -s "{{ state_dir }}/{{ ea_cluster_name }}-issuer-ca.crt"
+      args:
+        executable: /bin/bash
+      when:
+        - ea_issuer_ca_file is not defined
+        - kc_trust.status | default(0) != 200
+      changed_when: true
+
+    - name: Set extracted CA file
+      ansible.builtin.set_fact:
+        ea_issuer_ca_file: "{{ state_dir }}/{{ ea_cluster_name }}-issuer-ca.crt"
+      when:
+        - ea_issuer_ca_file is not defined
+        - kc_trust.status | default(0) != 200
+
+    # ------------------------------------------------------------------
+    # 3. rosa create external-auth-provider（冪等）
+    # ------------------------------------------------------------------
+    - name: List existing external auth providers
+      ansible.builtin.command: rosa list external-auth-providers -c {{ ea_cluster_name }} -o json
+      register: ea_list
+      changed_when: false
+      failed_when: false
+
+    - name: Parse existing providers
+      ansible.builtin.set_fact:
+        ea_existing: >-
+          {{ ((ea_list.stdout | from_json) if (ea_list.stdout | trim is match('^\[')) else [])
+             | selectattr('id', 'defined') | selectattr('id', 'equalto', ea_provider_name) | list }}
+
+    - name: Fail if provider exists with a different issuer (providers are immutable)
+      ansible.builtin.fail:
+        msg: >-
+          External auth provider '{{ ea_provider_name }}' は別の Issuer で登録済みです
+          ({{ ea_existing[0].issuer.url | default('unknown') }} != {{ ea_issuer_url }})。
+          Provider は編集できないため削除してから再実行してください:
+          rosa delete external-auth-provider {{ ea_provider_name }} -c {{ ea_cluster_name }} --yes
+      when:
+        - ea_existing | length > 0
+        - (ea_existing[0].issuer.url | default('')) != ea_issuer_url
+
+    - name: Create external auth provider
+      ansible.builtin.command:
+        argv: >-
+          {{ ['rosa', 'create', 'external-auth-provider',
+              '--cluster', ea_cluster_name,
+              '--name', ea_provider_name,
+              '--issuer-url', ea_issuer_url,
+              '--issuer-audiences', ea_console_client_id ~ ',' ~ ea_cli_client_id,
+              '--claim-mapping-username-claim', 'preferred_username',
+              '--claim-mapping-groups-claim', 'groups',
+              '--console-client-id', ea_console_client_id,
+              '--console-client-secret', ea_console_client_secret]
+             + (['--issuer-ca-file', ea_issuer_ca_file] if ea_issuer_ca_file is defined else []) }}
+      register: ea_create
+      when: ea_existing | length == 0
+      failed_when: false
+      no_log: true
+
+    - name: Show external auth provider creation result
+      ansible.builtin.debug:
+        msg: "{{ ((ea_create.stdout | default('')) ~ '\n' ~ (ea_create.stderr | default(''))) | replace(ea_console_client_secret, '********') }}"
+      when: ea_create is not skipped
+
+    - name: Fail if external auth provider creation failed
+      ansible.builtin.fail:
+        msg: "rosa create external-auth-provider が失敗しました（上の出力を確認してください）"
+      when:
+        - ea_create is not skipped
+        - ea_create.rc != 0
+        - "'already exist' not in ((ea_create.stderr | default('')) ~ (ea_create.stdout | default('')))"
+
+    # ------------------------------------------------------------------
+    # 4. 検証
+    # ------------------------------------------------------------------
+    - name: Verify ID token authentication against kube-apiserver (may take several minutes)
+      ansible.builtin.command: "{{ playbook_dir }}/files/verify-external-auth.sh"
+      environment:
+        TOKEN_URL: "{{ ea_issuer_url }}/protocol/openid-connect/token"
+        CLIENT_ID: "{{ ea_cli_client_id }}"
+        API_URL: "{{ ea_api_url }}"
+        ADMIN_USER: "{{ ea_admin_username }}"
+        ADMIN_PASS: "{{ ea_admin_password }}"
+        TEST_USER: "{{ 'user1' if (ea_user_count | int) > 0 else '' }}"
+        TEST_PASS: "{{ ea_user_password }}"
+        WAIT_SECONDS: "{{ ea_provider_wait_seconds }}"
+      register: ea_verify
+      changed_when: false
+
+    - name: Parse verification result
+      ansible.builtin.set_fact:
+        ea_result: "{{ ea_verify.stdout_lines | last | from_json }}"
+
+    - name: Show verification result
+      ansible.builtin.debug:
+        var: ea_result
+
+    - name: Fail if external auth is not effective
+      ansible.builtin.fail:
+        msg: >-
+          External Auth 経由の認証を確認できませんでした: {{ ea_result.reason | default('') }}
+          rosa describe external-auth-provider -c {{ ea_cluster_name }} --name {{ ea_provider_name }} で状態を確認してください。
+      when: not (ea_result.ok | bool)
+
+    - name: Warn if RBAC does not behave as expected
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: 想定と異なる RBAC 結果です。
+          {{ ea_admin_username }}: groups={{ ea_result.admin.userInfo.groups | default([]) }} nodes={{ ea_result.admin.nodes_http }}（期待: groups に {{ ea_admin_group }} を含み 200）
+          user1: nodes={{ ea_result.test.nodes_http }}（期待: 403）
+          groups にプレフィックスが付く場合は gitops/environments/external-oauth/resources/rbac のグループ名を合わせてください。
+      when: >-
+        (ea_admin_group not in (ea_result.admin.userInfo.groups | default([])))
+        or (ea_result.admin.nodes_http != '200')
+        or ((ea_user_count | int) > 0 and ea_result.test.nodes_http != '403')
+
+    - name: Show login information
+      ansible.builtin.debug:
+        msg:
+          - "━━━━━━━━ External Auth (Keycloak) ━━━━━━━━"
+          - "Issuer URL      : {{ ea_issuer_url }}"
+          - "Console         : {{ ea_console_url }}"
+          - "Keycloak Admin  : https://{{ ea_issuer_host }}/admin/  (user: admin / password: oc extract secret/keycloak-admin -n {{ kc_namespace }} --keys=password --to=-)"
+          - "cluster-admin   : {{ ea_admin_username }}  (Keycloak group: {{ ea_admin_group }} → ClusterRole cluster-admin)"
+          - "一般ユーザー    : {{ ('user1 .. user' ~ ea_user_count) if (ea_user_count | int) > 0 else '(なし)' }}  (Keycloak group: {{ ea_users_group }})"
+          - "kube-apiserver が認識したユーザー名: {{ ea_result.admin.userInfo.username | default('?') }}"
+          - "CLI ログイン    : oc login {{ ea_api_url }} --exec-plugin=oc-oidc --issuer-url={{ ea_issuer_url }} --client-id={{ ea_cli_client_id }} --extra-scopes=email,profile --callback-port=8080"
+          - "Break-glass     : ./scripts/external-auth.sh kubeconfig"

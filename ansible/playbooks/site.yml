@@ -11,6 +11,7 @@
 #     tackle_secret - MTA Tackle AI/LLM シークレット
 #     odh_storage   - OpenShift AI 用 S3 バケット + シークレット
 #     loki_storage  - Loki 用 S3 バケット + シークレット
+#     external_auth - Keycloak を ROSA HCP External OIDC Provider として登録（gitops の後に実行）
 #
 #   使用例:
 #     ansible-playbook site.yml -e "ansible_playbooks=gitops,configmaps"
@@ -76,4 +77,6 @@
 - import_playbook: setup_loki_storage.yml
   when: hostvars['localhost']['run_all'] | bool or 'loki_storage' in hostvars['localhost']['playbooks_list']
 
-
+- import_playbook: setup_external_auth.yml
+  # 'all' 指定時は実行しない（External Auth クラスター専用のため明示指定のみ）
+  when: "'external_auth' in hostvars['localhost']['playbooks_list']"
