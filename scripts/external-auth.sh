@@ -12,6 +12,14 @@
 #   ./scripts/external-auth.sh kubeconfig [cluster]  break-glass kubeconfig を用意してパスを表示
 #   ./scripts/external-auth.sh status     [cluster]  external auth provider / break-glass 一覧
 #   ./scripts/external-auth.sh login-help [cluster]  oc login (oc-oidc) コマンド例を表示
+#   ./scripts/external-auth.sh rosa <args...>        rosa をクラスター作成者（RHCS SA）として実行
+#
+# 権限について:
+#   Terraform はクラスターを RHCS サービスアカウント (RHCS_CLIENT_ID) で作成するため、
+#   クラスターの所有者は SA になる。rosa CLI に個人アカウントでログインしていると、
+#   組織管理者でない限り break-glass / external-auth-provider の作成が 403 になる。
+#   そのため本スクリプトの rosa 操作は SA でログインした専用 OCM 設定
+#   (.rosa-demo/ocm-sa.json, OCM_CONFIG) で実行する（個人の rosa login には影響しない）。
 #
 #   cluster 省略時: terraform/cluster の output cluster_name
 #
@@ -30,12 +38,31 @@ _ea_ok()    { echo -e "\033[0;32m[SUCCESS]\033[0m $1"; }
 _ea_warn()  { echo -e "\033[1;33m[WARNING]\033[0m $1"; }
 _ea_error() { echo -e "\033[0;31m[ERROR]\033[0m $1" >&2; }
 
+# rosa をクラスター作成者（RHCS SA）として実行する
+# RHCS_CLIENT_ID / RHCS_CLIENT_SECRET 未設定時は現在の rosa login のまま実行
+_ea_rosa() {
+    if [ -n "${RHCS_CLIENT_ID:-}" ] && [ -n "${RHCS_CLIENT_SECRET:-}" ]; then
+        local cfg="${_EA_STATE_DIR}/ocm-sa.json"
+        mkdir -p "$_EA_STATE_DIR"
+        if ! OCM_CONFIG="$cfg" rosa whoami >/dev/null 2>&1; then
+            OCM_CONFIG="$cfg" rosa login --client-id "$RHCS_CLIENT_ID" --client-secret "$RHCS_CLIENT_SECRET" >/dev/null 2>&1 || {
+                _ea_error "RHCS サービスアカウントで rosa login できませんでした（RHCS_CLIENT_ID / RHCS_CLIENT_SECRET を確認）"
+                return 1
+            }
+            chmod 600 "$cfg" 2>/dev/null || true
+        fi
+        OCM_CONFIG="$cfg" rosa "$@"
+    else
+        rosa "$@"
+    fi
+}
+
 break_glass_kubeconfig_path() {
     echo "${_EA_STATE_DIR}/${1}-break-glass.kubeconfig"
 }
 
 _ea_bg_ids() {
-    rosa list break-glass-credentials -c "$1" -o json 2>/dev/null | jq -r '.[]?.id // empty' 2>/dev/null
+    _ea_rosa list break-glass-credentials -c "$1" -o json 2>/dev/null | jq -r '.[]?.id // empty' 2>/dev/null
 }
 
 # 有効な break-glass kubeconfig を用意して KUBECONFIG を export する
@@ -64,7 +91,7 @@ ensure_break_glass_kubeconfig() {
     if [ -n "${BREAK_GLASS_USERNAME:-}" ]; then
         args+=(--username "${BREAK_GLASS_USERNAME}")
     fi
-    if ! rosa "${args[@]}"; then
+    if ! _ea_rosa "${args[@]}"; then
         _ea_error "break-glass credential の作成に失敗しました"
         _ea_error "クラスターが External Auth 有効で作成されているか確認してください: rosa describe cluster -c ${cluster}"
         return 1
@@ -93,7 +120,7 @@ ensure_break_glass_kubeconfig() {
     local tmp
     tmp="$(mktemp)"
     for _ in $(seq 1 60); do
-        if rosa describe break-glass-credential --id "$new_id" -c "$cluster" --kubeconfig > "$tmp" 2>/dev/null \
+        if _ea_rosa describe break-glass-credential --id "$new_id" -c "$cluster" --kubeconfig > "$tmp" 2>/dev/null \
             && grep -q '^apiVersion:' "$tmp"; then
             install -m 600 "$tmp" "$kubeconfig"
             rm -f "$tmp"
@@ -128,6 +155,12 @@ _ea_default_cluster() {
 _ea_main() {
     set -e
     local cmd="${1:-}"
+    # rosa パススルー（クラスター名解決不要）
+    if [ "$cmd" = "rosa" ]; then
+        shift
+        _ea_rosa "$@"
+        return $?
+    fi
     local cluster="${2:-}"
     [ -z "$cluster" ] && cluster="$(_ea_default_cluster)"
     if [ -z "$cmd" ] || [ -z "$cluster" ]; then
@@ -144,18 +177,18 @@ _ea_main() {
             ;;
         status)
             echo "== rosa describe cluster (External Auth) =="
-            rosa describe cluster -c "$cluster" -o json 2>/dev/null \
+            _ea_rosa describe cluster -c "$cluster" -o json 2>/dev/null \
                 | jq '{name, state, external_auth_config: (.external_auth_config // null)}' || true
             echo ""
             echo "== External auth providers =="
-            rosa list external-auth-providers -c "$cluster" || true
+            _ea_rosa list external-auth-providers -c "$cluster" || true
             echo ""
             echo "== Break-glass credentials =="
-            rosa list break-glass-credentials -c "$cluster" || true
+            _ea_rosa list break-glass-credentials -c "$cluster" || true
             ;;
         login-help)
             local api issuer_host
-            api="$(rosa describe cluster -c "$cluster" -o json 2>/dev/null | jq -r '.api.url // empty')"
+            api="$(_ea_rosa describe cluster -c "$cluster" -o json 2>/dev/null | jq -r '.api.url // empty')"
             issuer_host="$(oc get route keycloak -n keycloak -o jsonpath='{.spec.host}' 2>/dev/null || true)"
             echo "oc login ${api:-<API_URL>} --exec-plugin=oc-oidc \\"
             echo "  --issuer-url=https://${issuer_host:-<keycloak-route>}/realms/${KEYCLOAK_REALM:-openshift} \\"

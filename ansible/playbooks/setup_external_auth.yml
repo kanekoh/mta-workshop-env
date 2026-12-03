@@ -26,6 +26,8 @@
   vars:
     cluster_info_file: "{{ playbook_dir }}/../cluster_info.json"
     repo_root: "{{ (playbook_dir ~ '/../..') | realpath }}"
+    # rosa はクラスター作成者（RHCS SA）として実行（個人アカウントだと 403 になるため）
+    ea_rosa: "{{ repo_root }}/scripts/external-auth.sh"
     state_dir: "{{ repo_root }}/.rosa-demo"
     kc_namespace: keycloak
     kc_realm: "{{ lookup('env', 'KEYCLOAK_REALM') | default('openshift', true) }}"
@@ -314,7 +316,7 @@
     # 3. rosa create external-auth-provider（冪等）
     # ------------------------------------------------------------------
     - name: List existing external auth providers
-      ansible.builtin.command: rosa list external-auth-providers -c {{ ea_cluster_name }} -o json
+      ansible.builtin.command: "{{ ea_rosa }} rosa list external-auth-providers -c {{ ea_cluster_name }} -o json"
       register: ea_list
       changed_when: false
       failed_when: false
@@ -331,7 +333,7 @@
           External auth provider '{{ ea_provider_name }}' は別の Issuer で登録済みです
           ({{ ea_existing[0].issuer.url | default('unknown') }} != {{ ea_issuer_url }})。
           Provider は編集できないため削除してから再実行してください:
-          rosa delete external-auth-provider {{ ea_provider_name }} -c {{ ea_cluster_name }} --yes
+          ./scripts/external-auth.sh rosa delete external-auth-provider {{ ea_provider_name }} -c {{ ea_cluster_name }} --yes
       when:
         - ea_existing | length > 0
         - (ea_existing[0].issuer.url | default('')) != ea_issuer_url
@@ -339,7 +341,7 @@
     - name: Create external auth provider
       ansible.builtin.command:
         argv: >-
-          {{ ['rosa', 'create', 'external-auth-provider',
+          {{ [ea_rosa, 'rosa', 'create', 'external-auth-provider',
               '--cluster', ea_cluster_name,
               '--name', ea_provider_name,
               '--issuer-url', ea_issuer_url,
@@ -396,7 +398,7 @@
       ansible.builtin.fail:
         msg: >-
           External Auth 経由の認証を確認できませんでした: {{ ea_result.reason | default('') }}
-          rosa describe external-auth-provider -c {{ ea_cluster_name }} --name {{ ea_provider_name }} で状態を確認してください。
+          ./scripts/external-auth.sh rosa describe external-auth-provider -c {{ ea_cluster_name }} --name {{ ea_provider_name }} で状態を確認してください。
       when: not (ea_result.ok | bool)
 
     - name: Warn if RBAC does not behave as expected
