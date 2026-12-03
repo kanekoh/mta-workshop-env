@@ -170,7 +170,7 @@ deploy.sh
 | 項目 | 値 |
 |------|-----|
 | Issuer URL | `https://<keycloak route>/realms/openshift` |
-| username claim | `preferred_username` |
+| username claim | `preferred_username`（prefixPolicy `NoPrefix` → ユーザー名は `cluster-admin` / `user1`。rosa CLI では指定できないため OCM API で provider を作成） |
 | groups claim | `groups`（Keycloak グループ名、フルパスなし） |
 | audiences | `openshift-console`, `openshift-cli` |
 | Console クライアント | `openshift-console`（confidential, redirect `<console>/auth/callback`） |
@@ -184,7 +184,7 @@ deploy.sh
 ### 前提
 
 - `env.sh` に `EXTERNAL_AUTH_ADMIN_PASSWORD` / `EXTERNAL_AUTH_USER_PASSWORD` を設定
-  （未設定時は `TF_VAR_admin_password` / `TF_VAR_workshop_user_password`）
+  （未設定時は `TF_VAR_cluster_admin_password` / `TF_VAR_workshop_user_password`。cluster-admin に `TF_VAR_admin_password` は使わない）
 - `gitops/environments/external-oauth/` を GitHub の `main` に push 済み（ArgoCD が参照）
 - `CLUSTER_VIA=terraform`（rosa-cli 方式は Ansible が動かないため未対応）
 
@@ -205,6 +205,9 @@ export PROFILE=external-oauth
 
 # 緊急用（Keycloak 停止時など）: break-glass kubeconfig（有効期限 BREAK_GLASS_EXPIRATION, 最大 24h）
 eval "$(./scripts/external-auth.sh kubeconfig | tail -1)"
+
+# ユーザー名・パスワード・URL の表示（env.sh を読み込んでから）
+source ./env.sh && ./scripts/external-auth.sh credentials
 
 # 状態確認
 ./scripts/external-auth.sh status

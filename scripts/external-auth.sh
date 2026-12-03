@@ -12,6 +12,7 @@
 #   ./scripts/external-auth.sh kubeconfig [cluster]  break-glass kubeconfig を用意してパスを表示
 #   ./scripts/external-auth.sh status     [cluster]  external auth provider / break-glass 一覧
 #   ./scripts/external-auth.sh login-help [cluster]  oc login (oc-oidc) コマンド例を表示
+#   ./scripts/external-auth.sh credentials [cluster] ユーザー名・パスワード・URL を表示（要 source ./env.sh）
 #   ./scripts/external-auth.sh rosa <args...>        rosa をクラスター作成者（RHCS SA）として実行
 #
 # 権限について:
@@ -148,6 +149,18 @@ ensure_break_glass_kubeconfig() {
     return 1
 }
 
+# break-glass kubeconfig を使って oc を実行（現在の oc コンテキストに依存しない・タイムアウト付き）
+_ea_oc() {
+    local cluster="$1"; shift
+    local kc
+    kc="$(break_glass_kubeconfig_path "$cluster")"
+    if [ -s "$kc" ]; then
+        KUBECONFIG="$kc" oc --request-timeout=15s "$@"
+    else
+        oc --request-timeout=15s "$@"
+    fi
+}
+
 _ea_default_cluster() {
     (cd "${_EA_ROOT_DIR}/terraform/cluster" 2>/dev/null && terraform output -raw cluster_name 2>/dev/null) || true
 }
@@ -189,10 +202,30 @@ _ea_main() {
         login-help)
             local api issuer_host
             api="$(_ea_rosa describe cluster -c "$cluster" -o json 2>/dev/null | jq -r '.api.url // empty')"
-            issuer_host="$(oc get route keycloak -n keycloak -o jsonpath='{.spec.host}' 2>/dev/null || true)"
+            issuer_host="$(_ea_oc "$cluster" get route keycloak -n keycloak -o jsonpath='{.spec.host}' 2>/dev/null || true)"
             echo "oc login ${api:-<API_URL>} --exec-plugin=oc-oidc \\"
             echo "  --issuer-url=https://${issuer_host:-<keycloak-route>}/realms/${KEYCLOAK_REALM:-openshift} \\"
             echo "  --client-id=openshift-cli --extra-scopes=email,profile --callback-port=8080"
+            ;;
+        credentials)
+            # ユーザー名とパスワードを表示（パスワードは env.sh の値。Keycloak 管理者はクラスターの Secret）
+            local admin_user admin_pass user_pass user_count kc_pass issuer_host console
+            admin_user="${EXTERNAL_AUTH_ADMIN_USERNAME:-cluster-admin}"
+            admin_pass="${EXTERNAL_AUTH_ADMIN_PASSWORD:-${TF_VAR_cluster_admin_password:-}}"
+            user_pass="${EXTERNAL_AUTH_USER_PASSWORD:-${TF_VAR_workshop_user_password:-}}"
+            user_count="${TF_VAR_workshop_user_count:-0}"
+            issuer_host="$(_ea_oc "$cluster" get route keycloak -n keycloak -o jsonpath='{.spec.host}' 2>/dev/null || true)"
+            kc_pass="$(_ea_oc "$cluster" get secret keycloak-admin -n keycloak -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+            console="$(_ea_rosa describe cluster -c "$cluster" -o json 2>/dev/null | jq -r '.console.url // empty')"
+            if [ -z "$admin_pass" ]; then
+                _ea_warn "パスワードが空です。env.sh を読み込んでから実行してください: source ./env.sh"
+            fi
+            echo "Console          : ${console:-<unknown>}"
+            echo "cluster-admin    : ${admin_user} / ${admin_pass:-<未設定>}"
+            if [ "$user_count" -gt 0 ] 2>/dev/null; then
+                echo "一般ユーザー     : user1..user${user_count} / ${user_pass:-<未設定>}"
+            fi
+            echo "Keycloak 管理画面: https://${issuer_host:-<keycloak-route>}/admin/  admin / ${kc_pass:-<取得できません>}"
             ;;
         *)
             _ea_error "不明なコマンド: ${cmd}"

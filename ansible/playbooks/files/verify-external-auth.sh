@@ -9,6 +9,8 @@
 # 任意:
 #   TEST_USER TEST_PASS   一般ユーザー検証（未設定ならスキップ）
 #   WAIT_SECONDS          Provider 反映待ちの最大秒数（デフォルト 1200）
+#   EXPECT_USERNAME       kube-apiserver が認識するユーザー名がこの値になるまで待つ
+#                         （Provider 再作成直後は旧設定のまま認証が通るため）
 #
 # 出力: 最終行に JSON（Ansible でパース）
 set -uo pipefail
@@ -53,12 +55,17 @@ while :; do
         admin_code=$(echo "$out" | head -n1)
         admin_review=$(echo "$out" | sed '1d')
         if [ "$admin_code" = "201" ]; then
-            break
+            seen_user=$(echo "$admin_review" | jq -r '.status.userInfo.username // empty')
+            if [ -z "${EXPECT_USERNAME:-}" ] || [ "$seen_user" = "$EXPECT_USERNAME" ]; then
+                break
+            fi
+            echo "INFO: 認識ユーザー名が旧設定のままです (${seen_user})。kube-apiserver への反映待ち..." >&2
+        else
+            echo "INFO: kube-apiserver がまだトークンを受け付けません (HTTP ${admin_code})。待機中..." >&2
         fi
-        echo "INFO: kube-apiserver がまだトークンを受け付けません (HTTP ${admin_code})。待機中..." >&2
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
-        jq -cn --arg code "$admin_code" '{ok:false, reason:"timeout waiting for external auth provider", admin_http:$code}'
+        jq -cn --arg code "$admin_code" --arg user "${seen_user:-}" '{ok:false, reason:"timeout waiting for external auth provider", admin_http:$code, admin_username:$user}'
         exit 0
     fi
     sleep 30

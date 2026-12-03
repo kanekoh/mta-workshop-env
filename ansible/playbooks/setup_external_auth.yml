@@ -9,12 +9,12 @@
 # 処理:
 #   1. Keycloak 用 Secret / ConfigMap / realm (users, groups, clients) を生成
 #   2. Keycloak の起動と OIDC discovery を確認
-#   3. rosa create external-auth-provider で Keycloak を Issuer として登録（冪等）
+#   3. OCM API で Keycloak を External auth provider として登録（prefix_policy 指定・冪等）
 #   4. ID トークンで kube-apiserver に認証できること、RBAC が効いていることを検証
 #
 # 環境変数（profiles/external-oauth.env / env.sh）:
 #   KEYCLOAK_REALM, EXTERNAL_AUTH_PROVIDER_NAME, EXTERNAL_AUTH_ADMIN_USERNAME
-#   EXTERNAL_AUTH_ADMIN_PASSWORD (fallback: TF_VAR_admin_password)
+#   EXTERNAL_AUTH_ADMIN_PASSWORD (fallback: TF_VAR_cluster_admin_password。TF_VAR_admin_password は使わない)
 #   EXTERNAL_AUTH_USER_PASSWORD  (fallback: TF_VAR_workshop_user_password)
 #   KEYCLOAK_ADMIN_PASSWORD, KEYCLOAK_CONSOLE_CLIENT_SECRET（未設定時は既存 Secret 再利用 or 自動生成）
 #   EXTERNAL_AUTH_ISSUER_CA_FILE（任意: Issuer の CA を明示する場合）
@@ -37,10 +37,14 @@
     ea_admin_group: cluster-admins
     ea_users_group: workshop-users
     ea_admin_username: "{{ lookup('env', 'EXTERNAL_AUTH_ADMIN_USERNAME') | default('cluster-admin', true) }}"
-    ea_admin_password: "{{ lookup('env', 'EXTERNAL_AUTH_ADMIN_PASSWORD') | default(lookup('env', 'TF_VAR_admin_password'), true) }}"
+    ea_admin_password: "{{ lookup('env', 'EXTERNAL_AUTH_ADMIN_PASSWORD') | default(lookup('env', 'TF_VAR_cluster_admin_password'), true) }}"
     ea_user_password: "{{ lookup('env', 'EXTERNAL_AUTH_USER_PASSWORD') | default(lookup('env', 'TF_VAR_workshop_user_password'), true) }}"
     ea_user_count: "{{ lookup('env', 'TF_VAR_workshop_user_count') | default('5', true) | int }}"
     ea_provider_wait_seconds: 1200
+    # ユーザー名に使うクレームと prefix ポリシー
+    #   NoPrefix: "cluster-admin" / "user1" のまま（未指定だと "<issuerURL>#user1" になる）
+    ea_username_claim: "{{ lookup('env', 'EXTERNAL_AUTH_USERNAME_CLAIM') | default('preferred_username', true) }}"
+    ea_username_prefix_policy: "{{ lookup('env', 'EXTERNAL_AUTH_USERNAME_PREFIX_POLICY') | default('NoPrefix', true) }}"
     ea_protocol_mappers:
       - name: groups
         protocol: openid-connect
@@ -86,7 +90,7 @@
           - ea_user_password | length > 0
         fail_msg: >-
           ユーザーパスワードが未設定です。env.sh に EXTERNAL_AUTH_ADMIN_PASSWORD と
-          EXTERNAL_AUTH_USER_PASSWORD（または TF_VAR_admin_password / TF_VAR_workshop_user_password）を設定してください。
+          EXTERNAL_AUTH_USER_PASSWORD（または TF_VAR_cluster_admin_password / TF_VAR_workshop_user_password）を設定してください。
         quiet: true
 
     - name: Load cluster information
@@ -313,62 +317,121 @@
         - kc_trust.status | default(0) != 200
 
     # ------------------------------------------------------------------
-    # 3. rosa create external-auth-provider（冪等）
+    # 3. External auth provider 登録（OCM API・冪等）
+    #   rosa CLI には username の prefixPolicy を指定する引数がなく、既定では
+    #   ユーザー名が "<issuerURL>#<user>" になるため、OCM API で prefix_policy を指定して作成する。
+    #   Provider は編集不可のため、設定が異なる場合は削除して作り直す。
     # ------------------------------------------------------------------
-    - name: List existing external auth providers
-      ansible.builtin.command: "{{ ea_rosa }} rosa list external-auth-providers -c {{ ea_cluster_name }} -o json"
-      register: ea_list
+    - name: Get OCM access token (RHCS service account = cluster owner)
+      ansible.builtin.command: "{{ ea_rosa }} rosa token"
+      register: ea_ocm_token_raw
       changed_when: false
-      failed_when: false
+      no_log: true
 
-    - name: Parse existing providers
+    - name: Set OCM API facts
       ansible.builtin.set_fact:
-        ea_existing: >-
-          {{ ((ea_list.stdout | from_json) if (ea_list.stdout | trim is match('^\[')) else [])
-             | selectattr('id', 'defined') | selectattr('id', 'equalto', ea_provider_name) | list }}
+        ea_ocm_token: "{{ ea_ocm_token_raw.stdout_lines | select('match', '^ey') | first }}"
+        ea_ocm_url: "https://api.openshift.com/api/clusters_mgmt/v1/clusters/{{ cluster_info.cluster.id }}/external_auth_config/external_auths"
+      no_log: true
 
-    - name: Fail if provider exists with a different issuer (providers are immutable)
-      ansible.builtin.fail:
+    - name: Build desired external auth provider
+      ansible.builtin.set_fact:
+        ea_desired:
+          id: "{{ ea_provider_name }}"
+          issuer: >-
+            {{ {'url': ea_issuer_url, 'audiences': [ea_console_client_id, ea_cli_client_id]}
+               | combine({'ca': lookup('file', ea_issuer_ca_file)} if ea_issuer_ca_file is defined else {}) }}
+          claim:
+            mappings:
+              username: >-
+                {{ {'claim': ea_username_claim}
+                   | combine({'prefix_policy': ea_username_prefix_policy} if ea_username_prefix_policy | length > 0 else {}) }}
+              groups:
+                claim: groups
+          clients:
+            - id: "{{ ea_console_client_id }}"
+              secret: "{{ ea_console_client_secret }}"
+              component:
+                name: console
+                namespace: openshift-console
+      no_log: true
+
+    - name: Get existing external auth provider
+      ansible.builtin.uri:
+        url: "{{ ea_ocm_url }}/{{ ea_provider_name }}"
+        headers:
+          Authorization: "Bearer {{ ea_ocm_token }}"
+        status_code: [200, 404]
+      register: ea_current
+      no_log: true
+
+    - name: Compare existing provider with desired configuration
+      ansible.builtin.set_fact:
+        ea_provider_exists: "{{ ea_current.status == 200 }}"
+        ea_provider_matches: >-
+          {{ ea_current.status == 200
+             and (ea_current.json.issuer.url | default('')) == ea_issuer_url
+             and (ea_current.json.issuer.audiences | default([]) | sort) == ([ea_console_client_id, ea_cli_client_id] | sort)
+             and (ea_current.json.claim.mappings.username.claim | default('')) == ea_username_claim
+             and (ea_current.json.claim.mappings.username.prefix_policy | default('')) == ea_username_prefix_policy
+             and (ea_current.json.claim.mappings.groups.claim | default('')) == 'groups' }}
+
+    - name: Show provider state
+      ansible.builtin.debug:
         msg: >-
-          External auth provider '{{ ea_provider_name }}' は別の Issuer で登録済みです
-          ({{ ea_existing[0].issuer.url | default('unknown') }} != {{ ea_issuer_url }})。
-          Provider は編集できないため削除してから再実行してください:
-          ./scripts/external-auth.sh rosa delete external-auth-provider {{ ea_provider_name }} -c {{ ea_cluster_name }} --yes
+          External auth provider '{{ ea_provider_name }}':
+          {{ 'up to date' if ea_provider_matches | bool else ('differs → recreate' if ea_provider_exists | bool else 'not found → create') }}
+          (username claim={{ ea_username_claim }}, prefix_policy={{ ea_username_prefix_policy | default('', true) or '(default)' }})
+
+    - name: Delete outdated external auth provider (providers are immutable)
+      ansible.builtin.uri:
+        url: "{{ ea_ocm_url }}/{{ ea_provider_name }}"
+        method: DELETE
+        headers:
+          Authorization: "Bearer {{ ea_ocm_token }}"
+        status_code: [200, 202, 204, 404]
       when:
-        - ea_existing | length > 0
-        - (ea_existing[0].issuer.url | default('')) != ea_issuer_url
+        - ea_provider_exists | bool
+        - not (ea_provider_matches | bool)
+      no_log: true
+
+    - name: Wait for provider deletion
+      ansible.builtin.uri:
+        url: "{{ ea_ocm_url }}/{{ ea_provider_name }}"
+        headers:
+          Authorization: "Bearer {{ ea_ocm_token }}"
+        status_code: [200, 404]
+      register: ea_deleted
+      until: ea_deleted.status == 404
+      retries: 30
+      delay: 10
+      when:
+        - ea_provider_exists | bool
+        - not (ea_provider_matches | bool)
+      no_log: true
 
     - name: Create external auth provider
-      ansible.builtin.command:
-        argv: >-
-          {{ [ea_rosa, 'rosa', 'create', 'external-auth-provider',
-              '--cluster', ea_cluster_name,
-              '--name', ea_provider_name,
-              '--issuer-url', ea_issuer_url,
-              '--issuer-audiences', ea_console_client_id ~ ',' ~ ea_cli_client_id,
-              '--claim-mapping-username-claim', 'preferred_username',
-              '--claim-mapping-groups-claim', 'groups',
-              '--console-client-id', ea_console_client_id,
-              '--console-client-secret', ea_console_client_secret]
-             + (['--issuer-ca-file', ea_issuer_ca_file] if ea_issuer_ca_file is defined else []) }}
+      ansible.builtin.uri:
+        url: "{{ ea_ocm_url }}"
+        method: POST
+        headers:
+          Authorization: "Bearer {{ ea_ocm_token }}"
+        body_format: json
+        body: "{{ ea_desired }}"
+        status_code: [200, 201]
       register: ea_create
-      when: ea_existing | length == 0
+      when: not (ea_provider_matches | bool)
       failed_when: false
       no_log: true
 
-    - name: Show external auth provider creation result
-      ansible.builtin.debug:
-        msg: "{{ ((ea_create.stdout | default('')) ~ '\n' ~ (ea_create.stderr | default(''))) | replace(ea_console_client_secret, '********') }}"
-      when: ea_create is not skipped
-
     - name: Fail if external auth provider creation failed
       ansible.builtin.fail:
-        msg: "rosa create external-auth-provider が失敗しました（上の出力を確認してください）"
+        msg: >-
+          External auth provider の作成に失敗しました (HTTP {{ ea_create.status | default('?') }}):
+          {{ (ea_create.json | default({})).reason | default(ea_create.msg | default('')) }}
       when:
         - ea_create is not skipped
-        - ea_create.rc != 0
-        - "'already exist' not in ((ea_create.stderr | default('')) ~ (ea_create.stdout | default('')))"
-
+        - ea_create.status | default(0) not in [200, 201]
     # ------------------------------------------------------------------
     # 4. 検証
     # ------------------------------------------------------------------
@@ -383,6 +446,7 @@
         TEST_USER: "{{ 'user1' if (ea_user_count | int) > 0 else '' }}"
         TEST_PASS: "{{ ea_user_password }}"
         WAIT_SECONDS: "{{ ea_provider_wait_seconds }}"
+        EXPECT_USERNAME: "{{ ea_admin_username if ea_username_prefix_policy == 'NoPrefix' else '' }}"
       register: ea_verify
       changed_when: false
 
@@ -407,9 +471,11 @@
           WARNING: 想定と異なる RBAC 結果です。
           {{ ea_admin_username }}: groups={{ ea_result.admin.userInfo.groups | default([]) }} nodes={{ ea_result.admin.nodes_http }}（期待: groups に {{ ea_admin_group }} を含み 200）
           user1: nodes={{ ea_result.test.nodes_http }}（期待: 403）
+          username={{ ea_result.admin.userInfo.username | default('?') }}（期待: {{ ea_admin_username }}）
           groups にプレフィックスが付く場合は gitops/environments/external-oauth/resources/rbac のグループ名を合わせてください。
       when: >-
         (ea_admin_group not in (ea_result.admin.userInfo.groups | default([])))
+        or (ea_username_prefix_policy == 'NoPrefix' and ea_result.admin.userInfo.username | default('') != ea_admin_username)
         or (ea_result.admin.nodes_http != '200')
         or ((ea_user_count | int) > 0 and ea_result.test.nodes_http != '403')
 
